@@ -1,0 +1,9 @@
+node_modules/
+.cache/
+dist/
+*.sqlite
+*.sqlite-*
+test-results/
+backups/
+logs/
+.migration-*

@@ -19,6 +19,9 @@ test('portable Start.cmd migrates beside itself, checks paths, survives moves an
   const legacy = openLedger(path.join(appdata, 'LocalLedger'));
   const date = '2024-02-29';
   legacy.saveEntry({ date, category_id: legacy.categories()[0].id, amount: '0.30', note: '迁移记录' });
+  const product = legacy.saveInvestmentProduct({ name: '便携基金', type: '基金', purchase_date: '2024-02-28', initial_amount: '10000' });
+  legacy.saveCapitalChange(product, { date, amount: '5000' });
+  legacy.saveInvestmentReturns({ date, items: [{ product_id: product, amount: '-3.50', note: '理财迁移记录' }] });
   const snapshot = legacy.backup();
   legacy.close();
   const sourceBytes = readFileSync(path.join(appdata, 'LocalLedger', 'ledger.sqlite'));
@@ -89,4 +92,11 @@ test('portable Start.cmd migrates beside itself, checks paths, survives moves an
   const entries = await (await fetch(`${url}/api/entries?from=2024-02-29&to=2024-02-29`)).json();
   assert.equal(entries.totals.count, 2); assert.equal(entries.totals.total_cents, 100);
   assert.equal(entries.items[0].note, '便携运行');
+  const investments = await (await fetch(`${url}/api/investments/stats?from=${date}&to=${date}`)).json();
+  assert.equal(investments.products[0].name, '便携基金');
+  assert.equal(investments.holding_cost_cents, 1500000);
+  assert.equal(investments.holding_profit_cents, -350);
+  assert.equal(investments.missing, 1);
+  assert.equal(investments.holding_return_percent, null);
+  assert.match(await (await fetch(url)).text(), /page-investments/);
 });

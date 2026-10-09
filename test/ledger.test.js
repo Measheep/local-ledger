@@ -4,7 +4,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, 
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import http from 'node:http';
-import { openLedger, parseMoney, validDate } from '../db.js';
+import { openLedger, parseMoney, parseSignedMoney, validDate, inspectLedger } from '../db.js';
 import { createApp } from '../server.js';
 import { prepareDataDirectory, runningLedger } from '../storage.js';
 
@@ -25,6 +25,180 @@ function fixture(t, options) {
   return { ledger, dir, expense, income, add };
 }
 const leapRange = { from: '2024-02-28', to: '2024-03-01' };
+
+test('holding returns follow dated cost, preserve profit after redemption and reject invalid corrections', t => {
+  assert.equal(parseSignedMoney('-0.20') + parseSignedMoney('+0.10'), -10);
+  assert.equal(parseSignedMoney('-0'), 0);
+  for (const value of ['1e3', '0.001', 'NaN', '1000000000', '--1', '', 1, null]) assert.throws(() => parseSignedMoney(value));
+  const { ledger } = fixture(t, { today: () => '2024-03-02' });
+  const input = { name: '稳健理财', type: '银行理财', purchase_date: '2024-02-28', initial_amount: '10000' };
+  const product = ledger.saveInvestmentProduct(input);
+  const change = ledger.saveCapitalChange(product, { date: '2024-02-29', amount: '10000' });
+  const addReturn = (date, amount) => ledger.saveInvestmentReturns({ date, items: [{ product_id: product, amount }] });
+  addReturn('2024-02-28', '300'); addReturn('2024-02-29', '0'); addReturn('2024-03-01', '0');
+  const at = date => ledger.investmentStats({ from: date, to: date });
+  assert.equal(at('2024-02-28').holding_return_percent, 3);
+  assert.equal(at('2024-02-29').holding_cost_cents, 2000000);
+  assert.equal(at('2024-02-29').holding_return_percent, 1.5);
+  assert.equal(ledger.investmentReturns({ date: '2024-02-29' }).items[0].holding_return_percent, 1.5);
+  const partial = ledger.saveCapitalChange(product, { date: '2024-03-01', amount: '-15000' });
+  assert.equal(at('2024-03-01').holding_return_percent, 6);
+  const withdrawal = ledger.saveCapitalChange(product, { date: '2024-03-02', amount: '-5000' });
+  assert.equal(ledger.investmentProducts()[0].status, '已清仓');
+  assert.equal(at('2024-03-02').holding_profit_cents, 30000);
+  assert.equal(at('2024-03-02').holding_return_percent, null);
+  assert.match(at('2024-03-02').holding_return_reason, /成本为零/);
+  assert.equal(at('2024-03-03').series[0].amount_cents, 30000);
+  assert.equal(at('2024-02-29').products[0].status, '持有中');
+  assert.equal(at('2024-03-02').expected, 3);
+  assert.throws(() => ledger.deleteCapitalChange(product, change), /不能为负/);
+  assert.throws(() => ledger.saveInvestmentProduct({ ...input, initial_amount: '9000' }, product), /不能为负/);
+  assert.throws(() => ledger.saveCapitalChange(product, { date: '2024-02-27', amount: '1' }), /不能早于/);
+  assert.throws(() => ledger.saveInvestmentProduct({ ...input, purchase_date: '2024-02-29', initial_amount: '15000' }, product), /买入日期/);
+  assert.throws(() => ledger.deleteInvestmentProduct(product), /不能删除/);
+  ledger.deleteCapitalChange(product, withdrawal); ledger.deleteCapitalChange(product, partial);
+  ledger.saveCapitalChange(product, { date: '2024-02-29', amount: '5000' }, change);
+  assert.equal(at('2024-02-29').holding_return_percent, 2);
+  ledger.deleteCapitalChange(product, change);
+  ledger.saveInvestmentProduct({ ...input, initial_amount: '15000' }, product);
+  assert.equal(at('2024-02-28').holding_return_percent, 2);
+  const unused = ledger.saveInvestmentProduct({ ...input, name: '录错的产品' });
+  ledger.deleteInvestmentProduct(unused); assert.equal(ledger.investmentProducts().length, 1);
+});
+
+test('cumulative charts include the prefix, propagate historical gaps and share daily holding metrics', t => {
+  const { ledger } = fixture(t);
+  const product = ledger.saveInvestmentProduct({ name: '累计基金', type: '基金', purchase_date: '2024-02-28', initial_amount: '10000' });
+  for (const [date, amount] of [['2024-02-28', '100'], ['2024-02-29', '-30'], ['2024-03-01', '20']]) ledger.saveInvestmentReturns({ date, items: [{ product_id: product, amount }] });
+  const full = ledger.investmentStats(leapRange);
+  const partial = ledger.investmentStats({ from: '2024-02-29', to: '2024-03-01' });
+  assert.deepEqual(full.series.map(d => d.amount_cents), [10000, 7000, 9000]);
+  assert.deepEqual(partial.series.map(d => d.amount_cents), [7000, 9000]);
+  for (const key of ['holding_profit_cents', 'holding_cost_cents', 'holding_return_percent', 'expected', 'recorded']) assert.equal(full[key], partial[key]);
+  assert.equal(partial.holding_profit_cents, 9000); assert.ok(Math.abs(partial.holding_return_percent - 0.9) < 1e-10);
+  const detail = ledger.investmentReturns({ date: '2024-02-29' }).items[0];
+  assert.equal(detail.amount_cents, -3000); assert.equal(detail.holding_profit_cents, 7000);
+  assert.ok(Math.abs(detail.holding_return_percent - 0.7) < 1e-10);
+  assert.equal('annualized_percent' in detail, false); assert.equal('capital_days_cents' in full, false);
+  ledger.deleteInvestmentReturn(product, '2024-02-28');
+  let stats = ledger.investmentStats({ from: '2024-02-29', to: '2024-03-01' });
+  assert.deepEqual(stats.series.map(d => d.amount_cents), [null, null]);
+  assert.equal(stats.holding_profit_cents, -1000); assert.equal(stats.missing, 1); assert.equal(stats.holding_return_percent, null);
+  assert.equal(stats.series[0].daily_missing, 0); assert.equal(stats.series[0].daily_profit_cents, -3000);
+  ledger.saveInvestmentReturns({ date: '2024-02-28', items: [{ product_id: product, amount: '0' }] });
+  stats = ledger.investmentStats(leapRange);
+  assert.deepEqual(stats.series.map(d => d.amount_cents), [0, -3000, -1000]);
+  assert.equal(ledger.investmentStats({ from: '2024-02-27', to: '2024-02-27' }).series[0].amount_cents, null);
+});
+
+test('investment gaps, zero returns, portfolio aggregation and zero-capital earnings stay distinct', t => {
+  const { ledger } = fixture(t, { today: () => '2024-03-02' });
+  const first = ledger.saveInvestmentProduct({ name: '基金 A', type: '基金', purchase_date: '2024-02-28', initial_amount: '10000' });
+  const second = ledger.saveInvestmentProduct({ name: '股票 B', type: '股票', purchase_date: '2024-02-29', initial_amount: '20000' });
+  const save = (date, product_id, amount) => ledger.saveInvestmentReturns({ date, items: [{ product_id, amount }] });
+  save('2024-02-28', first, '1'); save('2024-02-29', first, '-1');
+  let stats = ledger.investmentStats(leapRange);
+  assert.equal(stats.expected, 5); assert.equal(stats.recorded, 2); assert.equal(stats.missing, 3);
+  assert.deepEqual(stats.series.map(d => d.amount_cents), [100, null, null]);
+  assert.equal(stats.holding_return_percent, null); assert.match(stats.holding_return_reason, /补齐/);
+  assert.equal(stats.series[1].daily_profit_cents, -100);
+  assert.equal(ledger.investmentStats({ from: '2024-02-28', to: '2024-02-29', type: '基金' }).holding_return_percent, 0);
+  assert.equal(ledger.investmentStats({ ...leapRange, product_id: second }).products.length, 1);
+  save('2024-02-29', second, '0'); save('2024-03-01', first, '0'); save('2024-03-01', second, '-2');
+  stats = ledger.investmentStats(leapRange);
+  assert.equal(stats.missing, 0); assert.equal(stats.holding_profit_cents, -200);
+  assert.equal(stats.holding_cost_cents, 3000000); assert.equal(stats.holding_return_percent, -200 / 3000000 * 100);
+  assert.equal(ledger.investmentReturns({ date: '2024-02-29', product_id: second }).items[0].amount_cents, 0);
+  save('2024-02-29', second, '3'); assert.equal(ledger.investmentProducts().find(p => p.id === second).return_count, 2);
+  ledger.deleteInvestmentReturn(second, '2024-02-29'); assert.equal(ledger.investmentStats(leapRange).missing, 1);
+  assert.throws(() => ledger.saveInvestmentReturns({ date: '2024-02-29', items: [{ product_id: first, amount: '999' }, { product_id: second, amount: 'bad' }] }));
+  assert.equal(ledger.investmentReturns({ date: '2024-02-29', product_id: first }).items[0].amount_cents, -100);
+  assert.throws(() => save('2024-02-28', second, '1'), /早于/);
+  assert.throws(() => ledger.saveInvestmentReturns({ date: '2024-02-29', items: [{ product_id: first, amount: '1' }, { product_id: first, amount: '2' }] }), /重复/);
+  save('2024-02-29', second, '0');
+  ledger.saveCapitalChange(first, { date: '2024-03-02', amount: '-10000' });
+  save('2024-03-02', second, '1');
+  stats = ledger.investmentStats({ from: '2024-03-02', to: '2024-03-02' });
+  assert.equal(stats.holding_return_percent, -100 / 2000000 * 100);
+  ledger.saveCapitalChange(second, { date: '2024-03-02', amount: '-20000' });
+  save('2024-03-02', first, '1'); save('2024-03-02', second, '-1');
+  stats = ledger.investmentStats({ from: '2024-03-02', to: '2024-03-02' });
+  assert.equal(stats.holding_profit_cents, -200); assert.equal(stats.expected, 5);
+  assert.equal(stats.holding_return_percent, null); assert.match(stats.holding_return_reason, /成本为零/);
+  assert.equal(ledger.investmentReturns({ date: '2024-02-27' }).items.length, 0);
+  assert.equal(ledger.investmentStats({ from: '2024-03-03', to: '2024-03-03' }).expected, 5);
+  assert.throws(() => ledger.investmentStats({ from: '2024-03-02', to: '2024-03-01' }));
+});
+
+test('long holding histories count missing days without multiplying cost by days', t => {
+  const { ledger } = fixture(t);
+  for (let i = 0; i < 3; i++) ledger.saveInvestmentProduct({ name: `边界 ${i}`, type: '其他', purchase_date: '1900-01-01', initial_amount: '999999999.99' });
+  const stats = ledger.investmentStats({ from: '1999-12-31', to: '1999-12-31' });
+  assert.equal(stats.holding_cost_cents, 299999999997); assert.equal(stats.expected, 36524 * 3);
+  assert.equal(stats.missing, stats.expected); assert.equal(stats.holding_return_percent, null);
+});
+
+test('v1 upgrade and v1/v2 restores preserve all investment data and validate corrupt histories', t => {
+  const dir = directory(t); t.after(() => remove(dir));
+  let ledger = openLedger(dir);
+  ledger.saveEntry({ date: '2024-02-29', amount: '1', category_id: ledger.categories()[0].id });
+  const oldBackup = ledger.backup(); ledger.close();
+  // Build a genuine v1 fixture without depending on a user's ledger or an older executable.
+  for (const filename of [oldBackup.path, path.join(dir, 'ledger.sqlite')]) {
+    const v1 = new DatabaseSync(filename);
+    v1.exec('DROP TABLE investment_daily_returns; DROP TABLE investment_capital_changes; DROP TABLE investment_products; PRAGMA user_version = 1;'); v1.close();
+  }
+  const before = readFileSync(path.join(dir, 'ledger.sqlite'));
+  ledger = openLedger(dir);
+  assert.equal(ledger.investmentProducts().length, 0);
+  const upgrade = ledger.backups().find(b => b.name.startsWith('before-upgrade-'));
+  assert.ok(upgrade); const check = new DatabaseSync(ledger.backupPath(upgrade.name), { readOnly: true });
+  assert.equal(inspectLedger(check).version, 1); check.close();
+  assert.notDeepEqual(readFileSync(path.join(dir, 'ledger.sqlite')), before);
+  const p = ledger.saveInvestmentProduct({ name: '迁移基金', type: '基金', purchase_date: '2024-02-28', initial_amount: '10000' });
+  ledger.saveCapitalChange(p, { date: '2024-02-29', amount: '10000' });
+  ledger.saveInvestmentReturns({ date: '2024-02-29', items: [{ product_id: p, amount: '-12.34', note: '保留收益' }] });
+  const modern = ledger.backup(); const bytes = readFileSync(modern.path);
+  ledger.close(); ledger = openLedger(dir);
+  assert.equal(ledger.investmentReturns({ date: '2024-02-29' }).items[0].amount_cents, -1234);
+  const modernStats = ledger.investmentStats(leapRange);
+  const restoredOld = ledger.restore(readFileSync(oldBackup.path));
+  assert.equal(restoredOld.products, 0); assert.equal(ledger.investmentProducts().length, 0);
+  assert.equal(ledger.entries(leapRange).totals.total_cents, 100);
+  ledger.restore(bytes); assert.deepEqual(ledger.investmentStats(leapRange), modernStats);
+  const corrupt = new DatabaseSync(modern.path);
+  corrupt.exec('PRAGMA ignore_check_constraints = ON; UPDATE investment_capital_changes SET amount_cents = -2000001;'); corrupt.close();
+  assert.throws(() => ledger.restore(readFileSync(modern.path)), /内容无效/);
+  assert.deepEqual(ledger.investmentStats(leapRange), modernStats);
+  ledger.close();
+  const target = path.join(dir, 'migrated'); prepareDataDirectory(target, dir);
+  const migrated = openLedger(target);
+  assert.deepEqual(migrated.investmentStats(leapRange), modernStats); migrated.close();
+});
+
+test('investment HTTP CRUD, write token and batch errors use the existing local API boundary', async t => {
+  const dir = directory(t); const { app, ledger } = createApp(dir);
+  const server = await new Promise(resolve => { const s = app.listen(0, '127.0.0.1', () => resolve(s)); });
+  t.after(async () => { server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); ledger.close(); remove(dir); });
+  const url = `http://127.0.0.1:${server.address().port}`;
+  const { token } = await (await fetch(`${url}/api/bootstrap`)).json();
+  const headers = { 'Content-Type': 'application/json', 'X-Ledger-Token': token };
+  const input = { name: '<script>product</script>', type: '基金', purchase_date: '2024-02-28', initial_amount: '10000' };
+  const post = (route, body, method = 'POST') => fetch(`${url}/api/investments${route}`, { method, headers, body: JSON.stringify(body) });
+  assert.equal((await fetch(`${url}/api/investments/products`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(input) })).status, 403);
+  const response = await post('/products', input); assert.equal(response.status, 201); const { id: product } = await response.json();
+  const change = await (await post(`/products/${product}/capital-changes`, { date: '2024-02-29', amount: '10000' })).json();
+  assert.equal((await post(`/products/${product}/capital-changes/${change.id}`, { date: '2024-02-29', amount: '5000' }, 'PUT')).status, 200);
+  assert.equal((await post('/returns', { date: '2024-02-29', items: [{ product_id: product, amount: '-1' }] }, 'PUT')).status, 200);
+  assert.equal((await post('/returns', { date: '2024-02-29', items: [{ product_id: product, amount: 'NaN' }] }, 'PUT')).status, 400);
+  const stats = await (await fetch(`${url}/api/investments/stats?from=2024-02-29&to=2024-02-29`)).json();
+  assert.equal(stats.series[0].amount_cents, null);
+  assert.equal(stats.series[0].daily_profit_cents, -100); assert.equal(stats.holding_profit_cents, -100);
+  assert.equal((await post('/products/999999', input, 'PUT')).status, 404);
+  assert.equal((await fetch(`${url}/api/investments/returns/${product}/2024-02-29`, { method: 'DELETE', headers })).status, 200);
+  assert.equal((await fetch(`${url}/api/investments/products/${product}/capital-changes/${change.id}`, { method: 'DELETE', headers })).status, 200);
+  assert.equal((await fetch(`${url}/api/investments/products/${product}`, { method: 'DELETE', headers })).status, 200);
+});
 
 test('money parsing is exact and invalid boundary inputs are rejected', () => {
   assert.equal(parseMoney('0.10') + parseMoney('0.20'), 30);

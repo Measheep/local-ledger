@@ -176,12 +176,45 @@ dialog .entry-form{padding-bottom:20px}
 .shutdown-message{padding:40px 20px;text-align:center}
 .shutdown-message h1{margin-bottom:16px}
 .shutdown-message p{line-height:1.8;color:var(--muted)}
+.investment-panel{margin-bottom:20px}
+.investment-chart-heading{align-items:start}
+#investment-chart-filters{display:flex;gap:12px;flex-wrap:wrap;margin-left:auto;max-width:100%}
+#investment-chart-filters label{display:flex;flex-direction:column;gap:7px;min-width:0;font-size:13px}
+#investment-chart-filters select{width:170px;max-width:100%}
+#investment-chart-filters label:last-child select{width:220px}
+#returns-form>.button-row .button{flex:1}
+#returns-save-status:empty{display:none}
+.investment-help{margin:0 0 20px;color:var(--muted);font-size:13px;font-weight:400}
+.investment-help summary{cursor:pointer;color:var(--accent);font-weight:600}
+.investment-help p{margin-top:8px;line-height:1.8}
+.investment-form{display:grid;gap:14px;padding:0 20px 20px}
+.investment-form>*{min-width:0}
+.investment-form label{display:flex;flex-direction:column;gap:7px}
+.investment-form .form-row{margin-bottom:0}
+.investment-form .form-error:empty{margin:0}
+.investment-form input[readonly]{background:var(--bg);color:var(--muted)}
+.wide-dialog{width:900px}
+#investment-products table,#investment-daily-detail table{min-width:820px}
+#investment-products td:first-child{min-width:140px;max-width:220px;overflow-wrap:anywhere}
+#investment-products td:first-child button{white-space:normal;text-align:left}
+#investment-products small,#investment-daily-detail small{display:block;margin-top:4px}
+#investment-products .actions{white-space:normal;min-width:270px}
+#capital-history table{min-width:560px}
+#returns-editor table{min-width:730px}
+#returns-editor .return-amount{width:150px}
+#returns-editor .return-note{min-width:140px}
+.investment-panel .button-row{flex-wrap:wrap}
+.investment-panel .inline-label input{width:155px}
+#investment-periods button[aria-pressed=true]{background:var(--accent-soft);color:var(--ink);border-color:var(--accent)}
+#investment-chart{height:330px}
 @media(max-width:1100px){.home-grid{grid-template-columns:1fr}.chart-grid{grid-template-columns:1fr}.day-totals{width:100%}}
 @media(max-width:650px){
+  #investment-chart-filters{width:100%;margin-left:0;display:grid;grid-template-columns:1fr 1fr}
+  #investment-chart-filters select,#investment-chart-filters label:last-child select{width:100%}
   .sidebar{position:relative;width:auto;border-right:0;border-bottom:1px solid var(--line);padding:16px 12px 10px;overflow:visible}
   .brand{margin:0 0 18px;font-size:18px;gap:8px}.brand-mark{width:30px;height:30px}
   .sidebar-bottom{padding:0;margin:0;position:absolute;right:12px;top:14px}.shutdown-button{width:auto;min-height:34px;padding:5px 9px;font-size:13px}
-  .sidebar nav{display:flex;justify-content:space-between;gap:2px}.sidebar nav a{font-size:13px;padding:8px 5px;gap:4px;flex-direction:column}.nav-dot{display:none}
+  .sidebar nav{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:2px}.sidebar nav a{font-size:13px;padding:8px 5px;gap:4px;flex-direction:column}.nav-dot{display:none}
   .workspace{margin:0}main{padding:20px 16px}.page-heading{gap:10px;flex-wrap:wrap}.page-heading .button-row{flex-wrap:wrap}.page-heading .button{padding:7px 10px}
   .metrics,.stats-metrics{gap:12px;grid-template-columns:1fr}.metric{padding:16px}.metric-value.money-display{font-size:36px}
   .stats-metrics .metric{flex-basis:100%}

@@ -57,7 +57,7 @@ export function prepareDataDirectory(directory, legacy = legacyDirectory) {
     const before = inspectLedger(source);
     source.prepare('VACUUM INTO ?').run(temp);
     snapshot = new DatabaseSync(temp, { readOnly: true });
-    if (JSON.stringify(before) !== JSON.stringify(inspectLedger(snapshot))) throw new Error('迁移前后流水或分类不一致，请先退出旧实例');
+    if (JSON.stringify(before) !== JSON.stringify(inspectLedger(snapshot))) throw new Error('迁移前后流水、分类或理财数据不一致，请先退出旧实例');
     snapshot.close(); snapshot = undefined;
     source.close(); source = undefined;
     const oldBackups = path.join(legacy, 'backups');

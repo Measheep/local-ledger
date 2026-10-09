@@ -21,8 +21,9 @@ export function createApp(directory, { shutdown = () => {} } = {}) {
     if (req.path.startsWith('/api/')) res.set('Cache-Control', 'no-store');
     next();
   });
+  app.use('/api/investments/returns', express.json({ limit: '512kb' }));
   app.use(express.json({ limit: '32kb' }));
-  app.get('/api/status', (_req, res) => res.json({ app: 'local-ledger', version: '1.0.0', path: ledger.filename }));
+  app.get('/api/status', (_req, res) => res.json({ app: 'local-ledger', version: '1.1.0', path: ledger.filename }));
   app.get('/api/bootstrap', (_req, res) => res.json({ token, today: localDate(), month: monthRange(), categories: ledger.categories() }));
   app.get('/api/categories', (_req, res) => res.json(ledger.categories()));
   app.post('/api/categories', (req, res) => res.status(201).json({ id: ledger.saveCategory(req.body) }));
@@ -33,6 +34,18 @@ export function createApp(directory, { shutdown = () => {} } = {}) {
   app.put('/api/entries/:id', (req, res) => res.json({ id: ledger.saveEntry(req.body, req.params.id) }));
   app.delete('/api/entries/:id', (req, res) => { ledger.deleteEntry(req.params.id); res.json({ ok: true }); });
   app.get('/api/stats', (req, res) => res.json(ledger.stats(req.query)));
+  app.get('/api/investments/products', (_req, res) => res.json(ledger.investmentProducts()));
+  app.post('/api/investments/products', (req, res) => res.status(201).json({ id: ledger.saveInvestmentProduct(req.body) }));
+  app.put('/api/investments/products/:id', (req, res) => res.json({ id: ledger.saveInvestmentProduct(req.body, req.params.id) }));
+  app.delete('/api/investments/products/:id', (req, res) => { ledger.deleteInvestmentProduct(req.params.id); res.json({ ok: true }); });
+  app.get('/api/investments/products/:id/capital-changes', (req, res) => res.json(ledger.capitalChanges(req.params.id)));
+  app.post('/api/investments/products/:id/capital-changes', (req, res) => res.status(201).json({ id: ledger.saveCapitalChange(req.params.id, req.body) }));
+  app.put('/api/investments/products/:id/capital-changes/:changeId', (req, res) => res.json({ id: ledger.saveCapitalChange(req.params.id, req.body, req.params.changeId) }));
+  app.delete('/api/investments/products/:id/capital-changes/:changeId', (req, res) => { ledger.deleteCapitalChange(req.params.id, req.params.changeId); res.json({ ok: true }); });
+  app.get('/api/investments/returns', (req, res) => res.json(ledger.investmentReturns(req.query)));
+  app.put('/api/investments/returns', (req, res) => res.json(ledger.saveInvestmentReturns(req.body)));
+  app.delete('/api/investments/returns/:productId/:date', (req, res) => { ledger.deleteInvestmentReturn(req.params.productId, req.params.date); res.json({ ok: true }); });
+  app.get('/api/investments/stats', (req, res) => res.json(ledger.investmentStats(req.query)));
   app.get('/api/export', (req, res) => {
     res.set('Content-Type', 'text/csv; charset=utf-8');
     res.attachment(`ledger-${localDate()}.csv`).send(ledger.csv(req.query));

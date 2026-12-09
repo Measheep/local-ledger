@@ -198,12 +198,14 @@ async function loadInvestments() {
   state.appliedInvestments = filter;
   $('#investments-metrics').innerHTML = metric('持有成本', data.holding_cost_cents, `截至 ${data.to} · 不含累计收益`) +
     metric('持有收益', data.holding_profit_cents, data.missing ? `截至 ${data.to} · 已录累计，历史记录未完整` : `买入以来累计 · 截至 ${data.to}`, data.holding_profit_cents > 0 ? 'income' : data.holding_profit_cents < 0 ? 'expense' : '') +
+    metric('当前资产', data.products.reduce((total, p) => total + p.asset_amount_cents, 0),
+      `截至 ${data.to} · ${data.products.some(p => p.holding_cost_cents > 0 && p.missing) ? '按已录收益估算' : '产品资产合计'}`) +
     `<article class="metric"><div class="metric-top">持有收益率</div><div class="metric-value ${returnColor(data.holding_return_percent)}">${holdingReturnText(data)}</div><p class="metric-foot">${escape(data.holding_return_reason || `截至 ${data.to} · 持有收益 ÷ 持有成本`)}</p></article><article class="metric"><div class="metric-top">录入完整度</div><div class="metric-value">${data.recorded} / ${data.expected}</div><p class="metric-foot">买入以来至 ${data.to}<br>${data.expected ? `已录 / 应录产品日 · 缺 ${data.missing} 条` : '没有应录记录'}</p></article>`;
-  $('#investment-products').innerHTML = data.products.length ? `<div class="table-wrap"><table><thead><tr><th>产品</th><th class="amount">持有成本 / 元</th><th class="amount">持有收益 / 元</th><th>持有收益率</th><th>操作</th></tr></thead><tbody>${data.products.map(p => `<tr><td><button class="text-button" data-action="view-product" data-id="${p.id}">${escape(p.name)}</button><small class="muted">${escape(p.type)} · ${p.status}</small></td><td class="amount">${money(p.holding_cost_cents)}</td><td class="amount ${returnColor(p.holding_profit_cents)}">${signedMoney(p.holding_profit_cents)}<small class="muted">已录 ${p.recorded} / 应录 ${p.expected}</small></td><td>${holdingReturnCell(p)}</td><td class="actions"><button class="text-button" data-action="edit-product" data-id="${p.id}">编辑</button><button class="text-button" data-action="correct-principal" data-id="${p.id}">修正初始本金</button><button class="text-button" data-action="open-capital" data-id="${p.id}">追加／赎回</button><button class="text-button action-delete" data-action="delete-product" data-id="${p.id}"${!p.can_delete ? ' disabled title="已有历史记录，不能删除"' : ''}>删除</button></td></tr>`).join('')}</tbody></table></div>` : empty('暂无理财产品', '点击“新增产品”，记录第一笔本金');
+  $('#investment-products').innerHTML = data.products.length ? `<div class="table-wrap"><table><thead><tr><th>产品</th><th class="amount">资产金额 / 元</th><th class="amount">持有成本 / 元</th><th class="amount">持有收益 / 元</th><th>持有收益率</th><th>操作</th></tr></thead><tbody>${data.products.map(p => `<tr><td><button class="text-button" data-action="view-product" data-id="${p.id}">${escape(p.name)}</button><small class="muted">${escape(p.type)} · ${p.status}</small></td><td class="amount">${money(p.asset_amount_cents)}${p.missing && p.holding_cost_cents > 0 ? '<small class="muted">按已录收益估算</small>' : ''}</td><td class="amount">${money(p.holding_cost_cents)}</td><td class="amount ${returnColor(p.holding_profit_cents)}">${signedMoney(p.holding_profit_cents)}<small class="muted">已录 ${p.recorded} / 应录 ${p.expected}</small></td><td>${holdingReturnCell(p)}</td><td class="actions"><button class="text-button" data-action="edit-product" data-id="${p.id}">编辑</button><button class="text-button" data-action="correct-principal" data-id="${p.id}">修正初始本金</button><button class="text-button" data-action="open-capital" data-id="${p.id}">追加／赎回${p.pending_count ? ` · ${p.pending_count} 期待确认` : ''}</button><button class="text-button action-delete" data-action="delete-product" data-id="${p.id}"${!p.can_delete ? ' disabled title="产品有历史记录或已启用定投，不能删除"' : ''}>删除</button></td></tr>`).join('')}</tbody></table></div>` : empty('暂无理财产品', '点击“新增产品”，记录第一笔本金');
   $('#investment-products-as-of').textContent = `截至 ${data.to} · 点击产品名称查看收益图`;
   drawInvestmentChart(data);
   if (!$('#investment-detail-date').value) $('#investment-detail-date').value = filter.to;
-  await loadInvestmentDetail();
+  if (!dailyDirty()) await loadInvestmentDetail();
 }
 function drawInvestmentChart(data) {
   disposeCharts();
@@ -228,17 +230,78 @@ function drawInvestmentChart(data) {
     if (!chart.containPixel({ gridIndex: 0 }, point)) return;
     const index = Math.round(chart.convertFromPixel({ seriesIndex: 0 }, point)[0]);
     const day = data.series[index];
-    if (day) { $('#investment-detail-date').value = day.date; loadInvestmentDetail().then(() => $('#investment-daily-detail').scrollIntoView({ block: 'nearest' })).catch(error => toast(error.message, true)); }
+    if (day) { selectDetailDate(day.date).then(() => $('#investment-daily-detail').scrollIntoView({ block: 'nearest' })).catch(error => toast(error.message, true)); }
   });
   state.charts.push(chart);
   $('#investment-chart-empty').hidden = data.series.some(d => d.amount_cents !== null);
 }
+function returnsTable(items, date) {
+  if (!items.length) return empty('这一天没有匹配的产品', '请先新增产品，或调整日期及页面筛选');
+  const rows = items.map(r => {
+    const name = escape(r.name);
+    const amount = r.amount_cents === null ? '' : (r.amount_cents / 100).toFixed(2);
+    return `<tr data-product-id="${r.product_id}">
+      <td>${name}<small class="muted">${escape(r.type)}</small></td><td class="amount">${money(r.holding_cost_cents)}</td>
+      <td><input class="return-amount" aria-label="${name}的收益" inputmode="decimal" maxlength="13"
+        placeholder="${r.required ? '待补录' : '可选填'}" value="${amount}"></td>
+      <td>${holdingReturnCell(r)}</td>
+      <td><input class="return-note" aria-label="${name}的收益备注" maxlength="500" value="${escape(r.note)}"></td>
+      <td><button type="button" class="text-button action-delete" data-action="delete-return" data-id="${r.product_id}"
+        data-date="${date}"${r.amount_cents === null ? ' disabled' : ''}>删除</button></td></tr>`;
+  });
+  return `<div class="table-wrap"><table><thead><tr><th>产品</th><th class="amount">持有成本 / 元</th>
+    <th>每日收益 / 元</th><th>持有收益率</th><th>备注</th><th>操作</th></tr></thead><tbody>${rows.join('')}</tbody></table></div>`;
+}
+function returnRowChanged(row) {
+  return [...row.querySelectorAll('input')].some(input => input.value !== input.defaultValue);
+}
+function dailyDirty() {
+  return $$('#investment-daily-detail tr[data-product-id]').some(returnRowChanged);
+}
+function leaveDailyEditor() {
+  if ($('#daily-returns-form').dataset.busy) return false;
+  if (!dailyDirty()) return true;
+  if (!confirm('放弃尚未保存的当日收益修改吗？')) return false;
+  $('#daily-returns-form').reset();
+  return true;
+}
+function invalidateDailyEditor() {
+  state.loads.investmentDetail = (state.loads.investmentDetail || 0) + 1;
+  $('#daily-returns-form').dataset.date = '';
+  $('#daily-returns-form button[type=submit]').disabled = true;
+  $('#investment-daily-detail').textContent = '正在加载…';
+}
+function stepDate(date, step) {
+  const stamp = Date.parse(date) + step * 86400000;
+  return new Date(Math.max(Date.parse('1900-01-01'), Math.min(Date.parse('9999-12-31'), stamp))).toISOString().slice(0, 10);
+}
+async function selectDetailDate(date) {
+  const picker = $('#investment-detail-date');
+  if (!date || !leaveDailyEditor()) { picker.value = state.detailDate || ''; return; }
+  picker.value = date;
+  await loadInvestmentDetail();
+}
 async function loadInvestmentDetail() {
   const seq = state.loads.investmentDetail = (state.loads.investmentDetail || 0) + 1;
-  const date = $('#investment-detail-date').value;
-  const data = await api(`/investments/returns?${params({ ...state.appliedInvestments, date })}`);
-  if (seq !== state.loads.investmentDetail || state.page !== 'investments') return;
-  $('#investment-daily-detail').innerHTML = data.items.length ? `<div class="table-wrap"><table><thead><tr><th>产品</th><th class="amount">持有成本 / 元</th><th class="amount">每日收益 / 元</th><th>持有收益率</th><th>备注</th><th>操作</th></tr></thead><tbody>${data.items.map(r => `<tr><td>${escape(r.name)}<small class="muted">${escape(r.type)}</small></td><td class="amount">${money(r.holding_cost_cents)}</td><td class="amount ${returnColor(r.amount_cents)}">${r.amount_cents === null ? r.required ? '待补录' : '无需录入' : signedMoney(r.amount_cents)}</td><td>${holdingReturnCell(r)}</td><td class="note">${escape(r.note)}</td><td><button class="text-button action-delete" data-action="delete-return" data-id="${r.product_id}" data-date="${date}"${r.amount_cents === null ? ' disabled' : ''}>删除</button></td></tr>`).join('')}</tbody></table></div>` : empty('这一天没有匹配的产品');
+  const form = $('#daily-returns-form');
+  const date = state.detailDate = $('#investment-detail-date').value;
+  const editor = $('#investment-daily-detail');
+  form.dataset.date = '';
+  $('button[type=submit]', form).disabled = true;
+  $('.form-error', form).textContent = '';
+  editor.textContent = '正在加载…';
+  try {
+    const { type, product_id } = filterValues('investments');
+    const data = await api(`/investments/returns?${params({ type, product_id, date })}`);
+    if (seq !== state.loads.investmentDetail || state.page !== 'investments') return;
+    editor.innerHTML = returnsTable(data.items, date);
+    form.dataset.date = date;
+    $('button[type=submit]', form).disabled = !data.items.length || Boolean(form.dataset.busy);
+  } catch (error) {
+    if (seq !== state.loads.investmentDetail || state.page !== 'investments') return;
+    editor.innerHTML = '<button type="button" class="text-button" data-action="retry-day">重试加载</button>';
+    $('.form-error', form).textContent = error.message;
+  }
 }
 function openProduct(product, correct = false) {
   const form = $('#product-form'); form.reset();
@@ -256,11 +319,43 @@ function resetCapitalForm() {
   const form = $('#capital-form'); const productId = form.elements.product_id.value;
   form.reset(); form.elements.product_id.value = productId; form.elements.change_id.value = ''; form.elements.date.value = state.today; $('.form-error', form).textContent = '';
 }
-async function loadCapitalHistory(productId) {
-  const records = await api(`/investments/products/${productId}/capital-changes`);
-  if ($('#capital-form').elements.product_id.value !== String(productId) || !$('#capital-dialog').open) return;
-  state.capitalChanges = records;
-  $('#capital-history').innerHTML = records.length ? `<div class="table-wrap"><table><thead><tr><th>生效日期</th><th class="amount">本金变动 / 元</th><th>备注</th><th>操作</th></tr></thead><tbody>${records.map(c => `<tr><td>${c.date}</td><td class="amount">${signedMoney(c.amount_cents)}</td><td class="note">${escape(c.note)}</td><td class="actions"><button class="text-button" data-action="edit-capital" data-id="${c.id}">编辑</button><button class="text-button action-delete" data-action="delete-capital" data-id="${c.id}">删除</button></td></tr>`).join('')}</tbody></table></div>` : empty('尚无追加或赎回记录');
+function capitalDialogOpen(productId) {
+  return $('#capital-dialog').open && $('#capital-form').elements.product_id.value === String(productId);
+}
+async function loadCapitalHistory(productId, more = false) {
+  const seq = state.loads.capitalHistory = (state.loads.capitalHistory || 0) + 1;
+  const offset = more ? state.capitalChanges.length : 0;
+  const { items, total } = await api(`/investments/products/${productId}/capital-changes?offset=${offset}`);
+  if (!capitalDialogOpen(productId) || seq !== state.loads.capitalHistory) return;
+  state.capitalChanges = more ? state.capitalChanges.concat(items) : items;
+  const rows = state.capitalChanges.map(c => `<li>
+    <time>${c.date}</time><span>${c.scheduled_date ? '定投 · ' : ''}${c.amount_cents < 0 ? '赎回' : '追加'}</span><strong class="amount">${signedMoney(c.amount_cents)}</strong>
+    <span class="actions"><button class="text-button" data-action="edit-capital" data-id="${c.id}">编辑</button> <button class="text-button action-delete" data-action="delete-capital" data-id="${c.id}">删除</button></span>
+    ${c.note ? `<small>${escape(c.note)}</small>` : ''}</li>`).join('');
+  $('#capital-history').innerHTML = `<h3>本金变动 <small>共 ${total} 笔</small></h3>${total ? `<ul class="capital-list">${rows}</ul>` : '<p class="muted">尚无追加或赎回记录</p>'}
+    ${state.capitalChanges.length < total ? '<button class="text-button" data-action="more-capital">查看更多</button>' : ''}`;
+}
+async function loadRecurring(product) {
+  const seq = state.loads.recurring = (state.loads.recurring || 0) + 1;
+  const url = `/investments/products/${product.id}/recurring`;
+  const [rule, pending] = await Promise.all([api(url), api(url + '/pending')]);
+  if (!capitalDialogOpen(product.id) || seq !== state.loads.recurring) return;
+  const form = $('#recurring-form');
+  form.reset(); form.hidden = false;
+  form.elements.enabled.checked = Boolean(rule?.enabled);
+  form.elements.amount.value = rule ? (rule.amount_cents / 100).toFixed(2) : '';
+  form.elements.start_date.min = product.purchase_date;
+  form.elements.start_date.value = rule?.start_date || (product.purchase_date > state.today ? product.purchase_date : state.today);
+  for (const box of $$('[name=weekday]', form)) box.checked = (rule?.weekdays || [1,2,3,4,5]).includes(Number(box.value));
+  $('#recurring-fields').disabled = !rule?.enabled;
+  $('.form-error', form).textContent = '';
+  const panel = $('#recurring-pending');
+  panel.hidden = !pending.length;
+  panel.innerHTML = pending.length ? `<h3>待确认定投 · ${escape(product.name)}</h3>
+    <p class="muted">勾选要处理的日期，每次最多显示 100 期。</p>
+    <label class="check-label"><input type="checkbox" id="select-pending">全选本页</label>
+    <div class="pending-dates">${pending.map(p => `<label class="check-label"><input type="checkbox" name="pending-date" value="${p.date}">${p.date} · ¥${money(p.amount_cents)}</label>`).join('')}</div>
+    <div class="button-row"><button class="button" data-action="resolve-periods" data-choice="post">确认补记</button><button class="button secondary" data-action="resolve-periods" data-choice="skip">跳过</button></div>` : '';
 }
 async function openReturns(date) {
   $('#returns-date').value = date;
@@ -276,7 +371,7 @@ async function loadReturnsEditor(savedDate = '') {
     const data = await api(`/investments/returns?${params({ ...state.appliedInvestments, date })}`);
     if (seq !== state.loads.returnsEditor || !$('#returns-dialog').open) return;
     form.dataset.date = date;
-    $('#returns-editor').innerHTML = data.items.length ? `<div class="table-wrap"><table><thead><tr><th>产品</th><th class="amount">持有成本 / 元</th><th>每日收益 / 元</th><th>持有收益率</th><th>备注</th><th>操作</th></tr></thead><tbody>${data.items.map(r => `<tr data-product-id="${r.product_id}"><td>${escape(r.name)}</td><td class="amount">${money(r.holding_cost_cents)}</td><td><input class="return-amount" aria-label="${escape(r.name)}的收益" inputmode="decimal" maxlength="13" placeholder="${r.required ? '待补录' : '可选填'}" value="${r.amount_cents === null ? '' : (r.amount_cents / 100).toFixed(2)}"></td><td>${holdingReturnCell(r)}</td><td><input class="return-note" aria-label="${escape(r.name)}的收益备注" maxlength="500" value="${escape(r.note)}"></td><td><button type="button" class="text-button action-delete" data-action="delete-return" data-id="${r.product_id}" data-date="${date}"${r.amount_cents === null ? ' disabled' : ''}>删除</button></td></tr>`).join('')}</tbody></table></div>` : empty('这一天没有匹配的产品', '请先新增产品，或调整日期及页面筛选');
+    $('#returns-editor').innerHTML = returnsTable(data.items, date);
     $$('button[type=submit]', form).forEach(b => { b.disabled = !data.items.length; });
     const inputs = $$('.return-amount', form); (inputs.find(input => !input.value) || inputs[0])?.focus();
   } catch (error) { if (seq === state.loads.returnsEditor) { $('#returns-editor').textContent = ''; $('.form-error', form).textContent = `${date} 加载失败：${error.message}`; $('#returns-retry').dataset.savedDate = savedDate; $('#returns-retry').hidden = false; } }
@@ -295,6 +390,9 @@ async function loadPage() {
 async function navigate() {
   if (state.stopped) return;
   const page = location.hash.slice(1);
+  if (state.page === 'investments' && page !== 'investments' && !leaveDailyEditor()) {
+    history.replaceState(null, '', '#investments'); return;
+  }
   state.page = pageNames[page] ? page : 'home';
   $$('.page').forEach(el => { el.hidden = el.id !== `page-${state.page}`; });
   $$('nav a').forEach(el => { const active = el.dataset.page === state.page; el.classList.toggle('active', active); if (active) el.setAttribute('aria-current', 'page'); else el.removeAttribute('aria-current'); });
@@ -338,7 +436,13 @@ document.addEventListener('submit', async event => {
   const buttons = $$('button[type="submit"]', form);
   if (form.dataset.busy) return;
   form.dataset.busy = '1'; buttons.forEach(b => { b.disabled = true; });
-  if (form.id === 'returns-form') $('#returns-date').disabled = true;
+  const inline = form.id === 'daily-returns-form';
+  const earningsForm = inline || form.id === 'returns-form';
+  if (earningsForm) {
+    $(inline ? '#investment-detail-date' : '#returns-date').disabled = true;
+    if (inline) $$('[data-action=step-day]').forEach(button => { button.disabled = true; });
+    $$('input', form).forEach(input => { input.readOnly = true; });
+  }
   const errorNode = $('.form-error', form) || $('.form-error', form.parentElement);
   if (errorNode) errorNode.textContent = '';
   try {
@@ -365,21 +469,47 @@ document.addEventListener('submit', async event => {
       if (!/^\d{1,9}(\.\d{1,2})?$/.test(input.amount.trim())) throw new Error('请输入正数本金金额，使用操作选项区分追加与赎回');
       await api(`/investments/products/${input.product_id}/capital-changes${input.change_id ? `/${input.change_id}` : ''}`, { method: input.change_id ? 'PUT' : 'POST', body: { date: input.date, amount: `${input.kind === 'withdraw' ? '-' : ''}${input.amount.trim()}`, note: input.note } });
       resetCapitalForm(); await loadCapitalHistory(input.product_id); await loadInvestments(); toast('本金变动已保存');
-    } else if (form.id === 'returns-form') {
-      if (!form.dataset.date || form.dataset.date !== $('#returns-date').value) throw new Error('请等待所选日期加载完成');
-      const items = $$('tr[data-product-id]', form).filter(row => $('.return-amount', row).value.trim() !== '').map(row => ({ product_id: Number(row.dataset.productId), amount: $('.return-amount', row).value.trim(), note: $('.return-note', row).value }));
-      if (!items.length) throw new Error('请至少填写一个产品的收益；实际无收益请填 0');
+    } else if (form.id === 'recurring-form') {
+      const product = state.products.find(p => p.id === Number($('#capital-form').elements.product_id.value));
+      const { enabled, amount, start_date } = form.elements;
+      const weekdays = $$('[name=weekday]:checked', form).map(box => Number(box.value));
+      await api(`/investments/products/${product.id}/recurring`, { method: 'PUT', body: { enabled: enabled.checked, amount: amount.value, start_date: start_date.value, weekdays } });
+      await Promise.all([loadRecurring(product), loadCapitalHistory(product.id), loadInvestments()]);
+      toast('定投设置已保存');
+    } else if (earningsForm) {
       const savedDate = form.dataset.date;
-      await api('/investments/returns', { method: 'PUT', body: { date: savedDate, items } });
+      if (!savedDate || savedDate !== $(inline ? '#investment-detail-date' : '#returns-date').value) throw new Error('请等待所选日期加载完成');
+      const filled = $$('tr[data-product-id]', form).filter(row => $('.return-amount', row).value.trim());
+      const items = filled.filter(returnRowChanged)
+        .map(row => ({ product_id: Number(row.dataset.productId), amount: $('.return-amount', row).value.trim(), note: $('.return-note', row).value }));
+      if (!filled.length || (inline && !items.length)) throw new Error(inline ? '请先修改收益或备注并填写金额' : '请至少填写一个产品的收益；实际无收益请填 0');
+      if (items.length) await api('/investments/returns', { method: 'PUT', body: { date: savedDate, items } });
       $('#investment-detail-date').value = savedDate;
-      if (event.submitter?.value === 'continue') { $('#returns-date').value = nextReturnDate(savedDate, state.today); await loadReturnsEditor(savedDate); }
-      else $('#returns-dialog').close();
-      await loadInvestments(); toast(`已保存 ${items.length} 个产品的收益`);
+      if (inline) {
+        $$('input', form).forEach(input => { input.defaultValue = input.value; });
+      } else if (event.submitter?.value === 'continue') {
+        $('#returns-date').value = nextReturnDate(savedDate, state.today);
+        await loadReturnsEditor(items.length ? savedDate : '');
+      } else $('#returns-dialog').close();
+      try { await loadInvestments(); if (items.length) toast(`已保存 ${items.length} 个产品的收益`); }
+      catch (error) { toast(`收益已保存，刷新统计失败：${error.message}`, true); }
     } else if (form.id.endsWith('-filter-form')) {
+      if (form.id === 'investments-filter-form') {
+        if (!leaveDailyEditor()) return;
+        invalidateDailyEditor();
+      }
       state.entryPage = 1; await loadPage();
     }
   } catch (error) { if (errorNode && (!form.closest('dialog') || form.closest('dialog').open)) errorNode.textContent = error.message; else toast(error.message, true); }
-  finally { delete form.dataset.busy; buttons.forEach(b => { b.disabled = form.id === 'returns-form' && (!form.dataset.date || !$('#returns-editor tr[data-product-id]')); }); if (form.id === 'returns-form') $('#returns-date').disabled = false; }
+  finally {
+    delete form.dataset.busy;
+    buttons.forEach(b => { b.disabled = earningsForm && (!form.dataset.date || !$('tr[data-product-id]', form)); });
+    if (earningsForm) {
+      $(inline ? '#investment-detail-date' : '#returns-date').disabled = false;
+      if (inline) $$('[data-action=step-day]').forEach(button => { button.disabled = false; });
+      $$('input', form).forEach(input => { input.readOnly = false; });
+    }
+  }
 });
 document.addEventListener('change', event => {
   const el = event.target;
@@ -389,11 +519,15 @@ document.addEventListener('change', event => {
   if (el.form?.id === 'investments-filter-form') {
     if (['from', 'to'].includes(el.name)) setInvestmentPeriod(null);
     if (el.name === 'type' || el.name === 'product_id') {
+      if (!leaveDailyEditor()) { el.value = state.appliedInvestments?.[el.name] || ''; return; }
+      invalidateDailyEditor();
       if (el.name === 'type') $('#investments-filter-form').elements.product_id.value = '';
       loadInvestments().catch(error => toast(error.message, true));
     }
   }
-  if (el.id === 'investment-detail-date') loadInvestmentDetail().catch(error => toast(error.message, true));
+  if (el.id === 'select-pending') $$('[name=pending-date]').forEach(box => { box.checked = el.checked; });
+  if (el.id === 'investment-detail-date') selectDetailDate(el.value).catch(error => toast(error.message, true));
+  if (el.form?.id === 'recurring-form' && el.name === 'enabled') $('#recurring-fields').disabled = !el.checked;
   if (el.id === 'returns-date') loadReturnsEditor();
 });
 document.addEventListener('click', async event => {
@@ -402,6 +536,16 @@ document.addEventListener('click', async event => {
   const action = button.dataset.action;
   const rowId = Number(button.dataset.id);
   try {
+    if (action === 'step-day') {
+      const date = $('#investment-detail-date').value;
+      if (date) await selectDetailDate(stepDate(date, Number(button.dataset.step)));
+      return;
+    }
+    if (['investment-period', 'view-product', 'record-returns', 'delete-product'].includes(action)) {
+      if (!leaveDailyEditor()) return;
+      if (action === 'investment-period' || action === 'view-product') invalidateDailyEditor();
+    }
+    if (button.closest('form')?.dataset.busy || (action === 'close-dialog' && button.closest('dialog')?.querySelector('[data-busy]'))) return;
     if (action === 'close-dialog') { button.closest('dialog').close(); return; }
     if (action === 'new-entry') { openEntry(); return; }
     if (action === 'edit-entry') { openEntry(state.rows.get(rowId)); return; }
@@ -423,15 +567,31 @@ document.addEventListener('click', async event => {
     if (action === 'delete-capital' && !confirm('确定删除这笔本金变动吗？相关历史持有收益率将重新计算。')) return;
     if (action === 'delete-return' && !confirm('确定删除这条收益吗？有本金的日期将重新标记为缺失。')) return;
     button.disabled = true;
+    if (action === 'retry-day') await loadInvestmentDetail();
     if (action === 'retry-returns') await loadReturnsEditor(button.dataset.savedDate || '');
     if (action === 'investment-period') { setInvestmentPeriod(button.dataset.period); await loadInvestments(); }
     if (action === 'view-product') { $('#investments-filter-form').elements.product_id.value = String(rowId); await loadInvestments(); }
-    if (action === 'record-returns' || action === 'edit-day-returns') await openReturns(action === 'record-returns' ? state.today : $('#investment-detail-date').value);
+    if (action === 'record-returns') await openReturns(state.today);
     if (action === 'open-capital') {
       const product = state.products.find(p => p.id === rowId);
       $('#capital-form').elements.product_id.value = rowId; resetCapitalForm();
       $('#capital-dialog-title').textContent = `${product.name} · 追加／赎回`; $('#capital-history').textContent = '正在加载…';
-      $('#capital-dialog').showModal(); await loadCapitalHistory(rowId);
+      $('#recurring-form').hidden = true; $('#recurring-settings').open = false; $('#recurring-pending').hidden = true;
+      $('#capital-dialog').showModal(); await Promise.all([loadCapitalHistory(rowId), loadRecurring(product)]);
+    }
+    if (action === 'more-capital') await loadCapitalHistory($('#capital-form').elements.product_id.value, true);
+    if (action === 'resolve-periods') {
+      const panel = $('#recurring-pending');
+      if (panel.dataset.busy) return;
+      const dates = $$('[name=pending-date]:checked', panel).map(box => box.value);
+      if (!dates.length) throw new Error('请先选择要处理的定投日期');
+      panel.dataset.busy = '1';
+      try {
+        const product = state.products.find(p => p.id === Number($('#capital-form').elements.product_id.value));
+        await api(`/investments/products/${product.id}/recurring/pending`, { method: 'POST', body: { action: button.dataset.choice, dates } });
+        await Promise.all([loadRecurring(product), loadCapitalHistory(product.id), loadInvestments()]);
+        toast(button.dataset.choice === 'post' ? '所选定投已按原定日期补记' : '已跳过所选定投');
+      } finally { delete panel.dataset.busy; }
     }
     if (action === 'delete-product') { await api(`/investments/products/${rowId}`, { method: 'DELETE' }); await loadInvestments(); toast('产品已删除'); }
     if (action === 'delete-capital') {
@@ -443,7 +603,10 @@ document.addEventListener('click', async event => {
     if (action === 'delete-return') {
       await api(`/investments/returns/${rowId}/${button.dataset.date}`, { method: 'DELETE' });
       const row = button.closest('tr[data-product-id]');
-      if (row) { $('.return-amount', row).value = ''; $('.return-note', row).value = ''; row.cells[3].textContent = '—'; button.dataset.deleted = '1'; }
+      if (row) {
+        $$('input', row).forEach(input => { input.value = input.defaultValue = ''; });
+        row.cells[3].textContent = '—'; button.dataset.deleted = '1';
+      }
       await loadInvestments(); toast('收益已删除');
     }
     if (action === 'delete-entry') { await api(`/entries/${rowId}`, { method: 'DELETE' }); await refreshCategories(); await loadPage(); toast('记录已删除'); }
@@ -487,7 +650,7 @@ $('#restore-file').addEventListener('change', async event => {
   const restoreButton = $('[data-action="restore"]');
   try {
     if (file.size > 20 * 1024 * 1024) throw new Error('备份文件不能超过 20 MB');
-    if (!confirm(`恢复“${file.name}”将替换当前全部流水、分类和理财数据。旧版备份不含理财记录，会将理财数据恢复为空。程序会先保存恢复前备份。确定继续吗？`)) return;
+    if (!confirm(`恢复“${file.name}”将替换当前全部流水、分类和理财数据。v1 备份只含收支数据。恢复 v2 备份后，如需使用定投，仍需手动开启定投设置。程序会先保存恢复前备份。确定继续吗？`)) return;
     restoreButton.disabled = true; $('#restore-status').textContent = '正在检查并恢复账本，请稍候…';
     const result = await api('/restore', { method: 'POST', raw: true, body: await file.arrayBuffer() });
     state.rows.clear(); await refreshCategories(); $('#quick-entry').innerHTML = entryForm('quick-entry-form'); state.entryPage = 1;
@@ -498,6 +661,9 @@ $('#restore-file').addEventListener('change', async event => {
   finally { event.target.value = ''; restoreButton.disabled = false; }
 });
 window.addEventListener('resize', () => state.charts.forEach(chart => chart.resize()));
+document.addEventListener('cancel', event => {
+  if (event.target.querySelector('[data-busy]')) event.preventDefault();
+}, true);
 window.addEventListener('hashchange', navigate);
 window.addEventListener('focus', () => {
   const today = dateString(new Date());

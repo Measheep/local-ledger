@@ -37,14 +37,19 @@ test('holding returns follow dated cost, preserve profit after redemption and re
   const addReturn = (date, amount) => ledger.saveInvestmentReturns({ date, items: [{ product_id: product, amount }] });
   addReturn('2024-02-28', '300'); addReturn('2024-02-29', '0'); addReturn('2024-03-01', '0');
   const at = date => ledger.investmentStats({ from: date, to: date });
+  assert.equal(at('2024-02-27').products[0].asset_amount_cents, 0);
+  assert.equal(at('2024-02-28').products[0].asset_amount_cents, 1030000);
+  assert.equal(at('2024-02-29').products[0].asset_amount_cents, 2030000);
   assert.equal(at('2024-02-28').holding_return_percent, 3);
   assert.equal(at('2024-02-29').holding_cost_cents, 2000000);
   assert.equal(at('2024-02-29').holding_return_percent, 1.5);
   assert.equal(ledger.investmentReturns({ date: '2024-02-29' }).items[0].holding_return_percent, 1.5);
   const partial = ledger.saveCapitalChange(product, { date: '2024-03-01', amount: '-15000' });
+  assert.equal(at('2024-03-01').products[0].asset_amount_cents, 530000);
   assert.equal(at('2024-03-01').holding_return_percent, 6);
   const withdrawal = ledger.saveCapitalChange(product, { date: '2024-03-02', amount: '-5000' });
   assert.equal(ledger.investmentProducts()[0].status, '已清仓');
+  assert.equal(at('2024-03-02').products[0].asset_amount_cents, 0);
   assert.equal(at('2024-03-02').holding_profit_cents, 30000);
   assert.equal(at('2024-03-02').holding_return_percent, null);
   assert.match(at('2024-03-02').holding_return_reason, /成本为零/);
@@ -146,7 +151,7 @@ test('v1 upgrade and v1/v2 restores preserve all investment data and validate co
   // Build a genuine v1 fixture without depending on a user's ledger or an older executable.
   for (const filename of [oldBackup.path, path.join(dir, 'ledger.sqlite')]) {
     const v1 = new DatabaseSync(filename);
-    v1.exec('DROP TABLE investment_daily_returns; DROP TABLE investment_capital_changes; DROP TABLE investment_products; PRAGMA user_version = 1;'); v1.close();
+    v1.exec('DROP TABLE investment_recurring_periods; DROP TABLE investment_recurring_rules; DROP TABLE investment_daily_returns; DROP TABLE investment_capital_changes; DROP TABLE investment_products; PRAGMA user_version = 1;'); v1.close();
   }
   const before = readFileSync(path.join(dir, 'ledger.sqlite'));
   ledger = openLedger(dir);
@@ -176,6 +181,75 @@ test('v1 upgrade and v1/v2 restores preserve all investment data and validate co
   assert.deepEqual(migrated.investmentStats(leapRange), modernStats); migrated.close();
 });
 
+test('weekly contributions reconcile offline dates, preserve decisions and restart without duplicates', t => {
+  const dir = directory(t);
+  let date = '2024-02-29'; // Thursday, the rule starts on Friday.
+  const open = () => openLedger(dir, { today: () => date });
+  let ledger = open();
+  t.after(() => { ledger.close(); remove(dir); });
+  const product = ledger.saveInvestmentProduct({ name: '定投基金', type: '基金', purchase_date: date, initial_amount: '100' });
+  const rule = { enabled: true, amount: '1.25', start_date: '2024-03-01', weekdays: [1,2,3,4,5] };
+  for (const bad of [{ weekdays: [] }, { weekdays: [8] }, { amount: '-1' }, { start_date: '2024-02-01' }]) {
+    assert.throws(() => ledger.saveRecurringRule(product, { ...rule, ...bad }));
+  }
+  ledger.saveRecurringRule(product, rule); ledger.close();
+  date = '2024-03-05'; ledger = open(); ledger.checkContributions();
+  const pending = () => ledger.pendingPeriods(product).map(p => p.date);
+  const history = () => ledger.capitalHistory(product);
+  const cost = day => ledger.investmentStats({ from: day, to: day }).holding_cost_cents;
+  assert.deepEqual(pending(), ['2024-03-04','2024-03-01']);
+  assert.equal(history().total, 1); assert.equal(history().items[0].scheduled_date, date);
+  assert.equal(cost('2024-03-04'), 10000); assert.equal(cost(date), 10125);
+  const backup = readFileSync(ledger.backup().path);
+  const resolve = (action, dates) => ledger.resolvePeriods(product, { action, dates });
+  assert.throws(() => resolve('post', ['2024-03-01','2024-03-03']));
+  assert.equal(history().total, 1);
+  resolve('post', ['2024-03-01']); resolve('skip', ['2024-03-04']); resolve('post', ['2024-03-01']);
+  assert.equal(cost('2024-03-01'), 10125); assert.equal(cost(date), 10250);
+  const confirmed = readFileSync(ledger.backup().path);
+  ledger.restore(backup); assert.deepEqual(pending(), ['2024-03-04','2024-03-01']);
+  ledger.restore(confirmed); assert.deepEqual(pending(), []); assert.equal(history().total, 2);
+  const posted = history().items[0];
+  ledger.saveCapitalChange(product, { amount: '2', date: posted.date }, posted.id);
+  assert.equal(history().items[0].scheduled_date, date);
+  ledger.deleteCapitalChange(product, posted.id); ledger.close(); ledger = open();
+  assert.equal(history().total, 1); assert.deepEqual(pending(), []);
+  date = '2024-03-07';
+  ledger.saveRecurringRule(product, { ...rule, amount: '3' });
+  assert.equal(history().items[0].amount_cents, 125);
+  assert.deepEqual(ledger.pendingPeriods(product).map(p => p.amount_cents), [125]);
+  date = '2024-03-08'; ledger.checkContributions();
+  assert.equal(history().items[0].amount_cents, 300);
+  ledger.saveRecurringRule(product, { enabled: false });
+  date = '2024-03-12'; ledger.checkContributions(); ledger.saveRecurringRule(product, rule);
+  assert.deepEqual(pending(), ['2024-03-06']);
+  assert.equal(history().items[0].date, date);
+  for (let i = 0; i < 5; i++) ledger.saveCapitalChange(product, { amount: '1', date });
+  const first = history(); const second = ledger.capitalHistory(product, 5);
+  assert.equal(first.items.length, 5); assert.equal(first.total, 9);
+  assert.equal(second.items.length, 4); assert.ok(first.items[4].id > second.items[0].id);
+  ledger.saveCapitalChange(product, { date: '2024-03-01', amount: '2' }, second.items.at(-1).id);
+  assert.equal(ledger.capitalHistory(product, 5).items.at(-1).date, '2024-03-01');
+});
+
+test('v2 upgrade and restore preserve manual principal and start with empty rules', t => {
+  const dir = directory(t); let ledger = openLedger(dir);
+  t.after(() => { ledger.close(); remove(dir); });
+  const p = ledger.saveInvestmentProduct({ name: '基金', type: '基金', purchase_date: '2024-02-28', initial_amount: '1' });
+  ledger.saveCapitalChange(p, { amount: '5', date: '2024-03-01' });
+  ledger.close();
+  const filename = path.join(dir, 'ledger.sqlite'); const v2 = new DatabaseSync(filename);
+  v2.exec('DROP TABLE investment_recurring_periods; DROP TABLE investment_recurring_rules; PRAGMA user_version = 2'); v2.close();
+  const bytes = readFileSync(filename); ledger = openLedger(dir);
+  const upgrade = ledger.backups().find(b => b.name.startsWith('before-upgrade-'));
+  const before = new DatabaseSync(ledger.backupPath(upgrade.name), { readOnly: true });
+  assert.equal(inspectLedger(before).version, 2); before.close();
+  ledger.saveRecurringRule(p, { enabled: true, weekdays: [1], amount: '3', start_date: '2099-01-01' });
+  ledger.restore(bytes);
+  assert.equal(ledger.recurringSettings(p), null); assert.equal(ledger.capitalHistory(p).items[0].scheduled_date, null);
+  assert.equal(ledger.capitalHistory(p).items[0].amount_cents, 500);
+});
+
 test('investment HTTP CRUD, write token and batch errors use the existing local API boundary', async t => {
   const dir = directory(t); const { app, ledger } = createApp(dir);
   const server = await new Promise(resolve => { const s = app.listen(0, '127.0.0.1', () => resolve(s)); });
@@ -187,6 +261,11 @@ test('investment HTTP CRUD, write token and batch errors use the existing local 
   const post = (route, body, method = 'POST') => fetch(`${url}/api/investments${route}`, { method, headers, body: JSON.stringify(body) });
   assert.equal((await fetch(`${url}/api/investments/products`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(input) })).status, 403);
   const response = await post('/products', input); assert.equal(response.status, 201); const { id: product } = await response.json();
+  const ruleUrl = `/products/${product}/recurring`;
+  assert.equal((await post(ruleUrl, { enabled: true, start_date: '2099-01-01', weekdays: [1], amount: '3' }, 'PUT')).status, 200);
+  assert.deepEqual((await (await fetch(url + '/api/investments' + ruleUrl)).json()).weekdays, [1]);
+  assert.equal((await post(ruleUrl + '/pending', { action: 'skip', dates: ['2099-01-01'] })).status, 404);
+  assert.equal((await post(ruleUrl, { enabled: false }, 'PUT')).status, 200);
   const change = await (await post(`/products/${product}/capital-changes`, { date: '2024-02-29', amount: '10000' })).json();
   assert.equal((await post(`/products/${product}/capital-changes/${change.id}`, { date: '2024-02-29', amount: '5000' }, 'PUT')).status, 200);
   assert.equal((await post('/returns', { date: '2024-02-29', items: [{ product_id: product, amount: '-1' }] }, 'PUT')).status, 200);

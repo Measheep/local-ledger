@@ -94,10 +94,12 @@ function holdingReturn(profit, cost, missing) {
 export function inspectLedger(db) {
   db.exec('PRAGMA trusted_schema = OFF;');
   const version = db.prepare('PRAGMA user_version').get().user_version;
-  if (db.prepare('PRAGMA application_id').get().application_id !== APP_ID || ![1, 2].includes(version)) throw new Error('version');
+  if (db.prepare('PRAGMA application_id').get().application_id !== APP_ID || ![1, 2, 3].includes(version)) throw new Error('version');
   if (db.prepare('PRAGMA integrity_check').get().integrity_check !== 'ok') throw new Error('integrity');
   const objects = db.prepare("SELECT type, name FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'").all();
-  const tables = version === 1 ? 'categories,entries' : 'categories,entries,investment_capital_changes,investment_daily_returns,investment_products';
+  let tables = 'categories,entries';
+  if (version >= 2) tables += ',investment_capital_changes,investment_daily_returns,investment_products';
+  if (version >= 3) tables += ',investment_recurring_periods,investment_recurring_rules';
   if (objects.some(o => !['table', 'index'].includes(o.type)) || objects.filter(o => o.type === 'table').map(o => o.name).sort().join(',') !== tables) throw new Error('schema');
   const cats = db.prepare('SELECT id, name, direction, sort_order, active FROM categories ORDER BY id').all();
   const records = db.prepare('SELECT id, date, category_id, amount_cents, note, created_at, updated_at FROM entries ORDER BY id').all();
@@ -115,9 +117,9 @@ export function inspectLedger(db) {
     if (!catIds.has(e.category_id) || entryIds.has(e.id) || typeof e.created_at !== 'string' || typeof e.updated_at !== 'string' || !Number.isFinite(Date.parse(e.created_at)) || !Number.isFinite(Date.parse(e.updated_at))) throw new Error('entries');
     entryIds.add(e.id);
   }
-  const products = version === 2 ? db.prepare('SELECT id, name, type, purchase_date, initial_cents, note FROM investment_products ORDER BY id').all() : [];
-  const capitalChanges = version === 2 ? db.prepare('SELECT id, product_id, date, amount_cents, note FROM investment_capital_changes ORDER BY id').all() : [];
-  const returns = version === 2 ? db.prepare('SELECT product_id, date, amount_cents, note FROM investment_daily_returns ORDER BY product_id, date').all() : [];
+  const products = version >= 2 ? db.prepare('SELECT id, name, type, purchase_date, initial_cents, note FROM investment_products ORDER BY id').all() : [];
+  const capitalChanges = version >= 2 ? db.prepare('SELECT id, product_id, date, amount_cents, note FROM investment_capital_changes ORDER BY id').all() : [];
+  const returns = version >= 2 ? db.prepare('SELECT product_id, date, amount_cents, note FROM investment_daily_returns ORDER BY product_id, date').all() : [];
   const productMap = new Map();
   for (const p of products) {
     id(p.id); text(p.name, 80, '产品名称', true); text(p.type, 40, '产品类型', true); validDate(p.purchase_date); integer(p.initial_cents, 1, MAX_CENTS, '初始本金'); text(p.note, 500, '备注');
@@ -140,7 +142,30 @@ export function inspectLedger(db) {
     if (!p || r.date < p.purchase_date || returnKeys.has(key)) throw new Error('returns');
     returnKeys.add(key);
   }
-  return { version, cats, records, products, capitalChanges, returns };
+  const rules = version >= 3 ? db.prepare('SELECT product_id, start_date, amount_cents, weekdays, enabled, checked_through FROM investment_recurring_rules ORDER BY product_id').all() : [];
+  const periods = version >= 3 ? db.prepare('SELECT product_id, date, amount_cents, status, change_id FROM investment_recurring_periods ORDER BY product_id, date').all() : [];
+  const ruleMap = new Map();
+  for (const rule of rules) {
+    const product = productMap.get(rule.product_id);
+    validDate(rule.start_date); validDate(rule.checked_through);
+    integer(rule.amount_cents, 1, MAX_CENTS, '定投金额'); integer(rule.weekdays, 1, 127, '定投星期'); integer(rule.enabled, 0, 1, '定投状态');
+    if (!product || ruleMap.has(product.id) || rule.start_date < product.purchase_date) throw new Error('recurring rule');
+    ruleMap.set(product.id, rule);
+  }
+  const changeProducts = new Map(capitalChanges.map(c => [c.id, c.product_id]));
+  const linked = new Set(); const periodKeys = new Set();
+  for (const period of periods) {
+    const rule = ruleMap.get(period.product_id);
+    validDate(period.date); integer(period.amount_cents, 1, MAX_CENTS, '定投金额');
+    const key = `${period.product_id}:${period.date}`;
+    if (!rule || period.date < productMap.get(period.product_id).purchase_date || period.date > rule.checked_through || periodKeys.has(key) || !['pending', 'posted', 'skipped'].includes(period.status)) throw new Error('recurring period');
+    periodKeys.add(key);
+    if (period.change_id !== null) {
+      if (period.status !== 'posted' || changeProducts.get(period.change_id) !== period.product_id || linked.has(period.change_id)) throw new Error('recurring capital change');
+      linked.add(period.change_id);
+    }
+  }
+  return { version, cats, records, products, capitalChanges, returns, rules, periods };
 }
 
 export function openLedger(directory, { today = () => localDate() } = {}) {
@@ -170,15 +195,16 @@ export function openLedger(directory, { today = () => localDate() } = {}) {
       PRAGMA application_id = ${APP_ID}; PRAGMA user_version = 1;`);
     for (const [kind, names] of Object.entries(CATEGORIES)) names.forEach((name, index) => db.prepare('INSERT INTO categories(name, direction, sort_order) VALUES (?, ?, ?)').run(name, kind, index));
     db.exec('COMMIT');
-  } else if (![1, 2].includes(version) || appId !== APP_ID) {
+  } else if (![1, 2, 3].includes(version) || appId !== APP_ID) {
     db.close();
     throw new Error('账本格式或版本不兼容，请保留原文件并使用对应版本的程序');
   }
 
-  if (version !== 2) {
+  if (version < 3) {
     try {
-      if (version === 1) { inspectLedger(db); backup('before-upgrade'); }
-      db.exec(`BEGIN IMMEDIATE;
+      if (version > 0) { inspectLedger(db); backup('before-upgrade'); }
+      db.exec('BEGIN IMMEDIATE');
+      if (version < 2) db.exec(`
         CREATE TABLE investment_products (
           id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL CHECK(length(trim(name)) BETWEEN 1 AND 80),
           type TEXT NOT NULL CHECK(length(trim(type)) BETWEEN 1 AND 40), purchase_date TEXT NOT NULL,
@@ -194,7 +220,20 @@ export function openLedger(directory, { today = () => localDate() } = {}) {
           amount_cents INTEGER NOT NULL CHECK(amount_cents BETWEEN -${MAX_CENTS} AND ${MAX_CENTS}), note TEXT NOT NULL DEFAULT '' CHECK(length(note) <= 500),
           PRIMARY KEY(product_id, date)
         ) STRICT;
-        PRAGMA user_version = 2;
+      `);
+      db.exec(`CREATE TABLE investment_recurring_rules (
+          product_id INTEGER PRIMARY KEY REFERENCES investment_products(id) ON DELETE CASCADE,
+          start_date TEXT NOT NULL, amount_cents INTEGER NOT NULL CHECK(amount_cents BETWEEN 1 AND ${MAX_CENTS}),
+          weekdays INTEGER NOT NULL CHECK(weekdays BETWEEN 1 AND 127), enabled INTEGER NOT NULL CHECK(enabled IN (0,1)), checked_through TEXT NOT NULL
+        ) STRICT;
+        CREATE TABLE investment_recurring_periods (
+          product_id INTEGER NOT NULL REFERENCES investment_recurring_rules(product_id), date TEXT NOT NULL,
+          amount_cents INTEGER NOT NULL CHECK(amount_cents BETWEEN 1 AND ${MAX_CENTS}),
+          status TEXT NOT NULL CHECK(status IN ('pending','posted','skipped')),
+          change_id INTEGER UNIQUE REFERENCES investment_capital_changes(id) ON DELETE SET NULL,
+          CHECK(change_id IS NULL OR status = 'posted'), PRIMARY KEY(product_id,date)
+        ) STRICT;
+        PRAGMA user_version = 3;
         COMMIT;`);
     } catch (error) {
       if (db.isTransaction) db.exec('ROLLBACK');
@@ -338,6 +377,96 @@ export function openLedger(directory, { today = () => localDate() } = {}) {
     investmentProduct(productId);
     return db.prepare('SELECT * FROM investment_capital_changes WHERE product_id = ? ORDER BY date, id').all(Number(productId));
   }
+  function capitalHistory(productId, offset = 0) {
+    const p = investmentProduct(productId);
+    const start = integer(Number(offset), 0, Number.MAX_SAFE_INTEGER, '记录位置');
+    const total = db.prepare('SELECT COUNT(*) AS n FROM investment_capital_changes WHERE product_id = ?').get(p.id).n;
+    const items = db.prepare(`SELECT c.*, period.date AS scheduled_date FROM investment_capital_changes c
+      LEFT JOIN investment_recurring_periods period ON period.change_id = c.id
+      WHERE c.product_id = ? ORDER BY c.date DESC, c.id DESC LIMIT 5 OFFSET ?`).all(p.id, start);
+    return { total, items };
+  }
+  function recurringSettings(productId) {
+    const p = investmentProduct(productId);
+    const rule = db.prepare('SELECT * FROM investment_recurring_rules WHERE product_id = ?').get(p.id);
+    return rule ? { ...rule, enabled: Boolean(rule.enabled), weekdays: [1,2,3,4,5,6,7].filter(day => rule.weekdays & (1 << (day - 1))) } : null;
+  }
+  function pendingPeriods(productId) {
+    const p = investmentProduct(productId);
+    return db.prepare("SELECT date, amount_cents FROM investment_recurring_periods WHERE product_id = ? AND status = 'pending' ORDER BY date DESC LIMIT 100").all(p.id);
+  }
+  function postContribution(productId, date, cents) {
+    return Number(db.prepare("INSERT INTO investment_capital_changes(product_id,date,amount_cents,note) VALUES (?,?,?,'')").run(productId, date, cents).lastInsertRowid);
+  }
+  // Called inside the same transaction as the rule cursor and any capital writes.
+  function settleRule(rule, fromStamp, through) {
+    const end = Date.parse(through);
+    const insert = db.prepare(`INSERT INTO investment_recurring_periods(product_id,date,amount_cents,status)
+      VALUES (?,?,?,?) ON CONFLICT(product_id,date) DO NOTHING`);
+    const link = db.prepare('UPDATE investment_recurring_periods SET change_id = ? WHERE product_id = ? AND date = ?');
+    for (let stamp = Math.max(Date.parse(rule.start_date), fromStamp); stamp <= end; stamp += DAY) {
+      const day = new Date(stamp);
+      if (!(rule.weekdays & (1 << ((day.getUTCDay() + 6) % 7)))) continue;
+      const date = day.toISOString().slice(0, 10);
+      const automatic = stamp === end;
+      const inserted = insert.run(rule.product_id, date, rule.amount_cents, automatic ? 'posted' : 'pending').changes;
+      if (automatic && inserted) {
+        link.run(postContribution(rule.product_id, date, rule.amount_cents), rule.product_id, date);
+        capitalSchedule(investmentProduct(rule.product_id), capitalChanges(rule.product_id));
+      }
+    }
+    db.prepare('UPDATE investment_recurring_rules SET checked_through = MAX(checked_through, ?) WHERE product_id = ?').run(through, rule.product_id);
+  }
+  function settleDue(through) {
+    const rules = db.prepare('SELECT * FROM investment_recurring_rules WHERE enabled = 1 AND checked_through < ?').all(through);
+    for (const rule of rules) settleRule(rule, Date.parse(rule.checked_through) + DAY, through);
+  }
+  function checkContributions() {
+    const through = today();
+    if (db.prepare('SELECT 1 FROM investment_recurring_rules WHERE enabled = 1 AND checked_through < ? LIMIT 1').get(through)) mutate(() => settleDue(through));
+  }
+  function saveRecurringRule(productId, input) {
+    object(input);
+    const p = investmentProduct(productId);
+    if (typeof input.enabled !== 'boolean') throw new InputError('请选择定投状态');
+    const date = today();
+    return mutate(() => {
+      const old = db.prepare('SELECT * FROM investment_recurring_rules WHERE product_id = ?').get(p.id);
+      if (old?.enabled && old.checked_through < date) settleRule(old, Date.parse(old.checked_through) + DAY, date);
+      if (!input.enabled) {
+        db.prepare('UPDATE investment_recurring_rules SET enabled = 0 WHERE product_id = ?').run(p.id);
+        return;
+      }
+      const start = validDate(input.start_date);
+      if (start < p.purchase_date) throw new InputError('定投开始日期不能早于买入日期');
+      const amount = parseMoney(input.amount);
+      if (!Array.isArray(input.weekdays) || !input.weekdays.length || input.weekdays.length > 7) throw new InputError('请至少选择一个定投星期');
+      const weekdays = input.weekdays.reduce((mask, day) => mask | (1 << (integer(day, 1, 7, '定投星期') - 1)), 0);
+      db.prepare(`INSERT INTO investment_recurring_rules(product_id,start_date,amount_cents,weekdays,enabled,checked_through)
+        VALUES (?,?,?,?,1,?) ON CONFLICT(product_id) DO UPDATE SET start_date=excluded.start_date, amount_cents=excluded.amount_cents,
+        weekdays=excluded.weekdays, enabled=1, checked_through=MAX(checked_through,excluded.checked_through)`).run(p.id, start, amount, weekdays, date);
+      if (!old || (!old.enabled && old.checked_through <= date)) {
+        settleRule({ product_id: p.id, start_date: start, amount_cents: amount, weekdays }, Date.parse(old ? date : start), date);
+      }
+    });
+  }
+  function resolvePeriods(productId, input) {
+    const p = investmentProduct(productId);
+    object(input);
+    if (!['post', 'skip'].includes(input.action) || !Array.isArray(input.dates) || !input.dates.length || input.dates.length > 100) throw new InputError('请选择 1 至 100 期定投及处理方式');
+    const dates = [...new Set(input.dates.map(validDate))];
+    mutate(() => {
+      for (const date of dates) {
+        const period = db.prepare('SELECT * FROM investment_recurring_periods WHERE product_id = ? AND date = ?').get(p.id, date);
+        if (!period) throw new InputError('定投记录不存在', 404);
+        if (period.status !== 'pending') continue;
+        const post = input.action === 'post';
+        const changeId = post ? postContribution(p.id, date, period.amount_cents) : null;
+        db.prepare('UPDATE investment_recurring_periods SET status = ?, change_id = ? WHERE product_id = ? AND date = ?').run(post ? 'posted' : 'skipped', changeId, p.id, date);
+      }
+      if (input.action === 'post') capitalSchedule(p, capitalChanges(p.id));
+    });
+  }
   function investmentProducts() {
     const changes = db.prepare('SELECT * FROM investment_capital_changes ORDER BY date, id').all();
     const byProduct = new Map();
@@ -346,10 +475,14 @@ export function openLedger(directory, { today = () => localDate() } = {}) {
       byProduct.get(c.product_id).push(c);
     }
     return db.prepare(`SELECT p.*, (SELECT COUNT(*) FROM investment_daily_returns WHERE product_id = p.id) AS return_count,
-      (SELECT COUNT(*) FROM investment_capital_changes WHERE product_id = p.id) AS change_count FROM investment_products p ORDER BY p.id`).all().map(p => {
+      (SELECT COUNT(*) FROM investment_capital_changes WHERE product_id = p.id) AS change_count,
+      (SELECT COUNT(*) FROM investment_recurring_periods WHERE product_id = p.id AND status = 'pending') AS pending_count,
+      EXISTS(SELECT 1 FROM investment_recurring_periods WHERE product_id = p.id) AS has_periods,
+      EXISTS(SELECT 1 FROM investment_recurring_rules WHERE product_id = p.id AND enabled = 1) AS recurring_enabled
+      FROM investment_products p ORDER BY p.id`).all().map(p => {
       const schedule = capitalSchedule(p, byProduct.get(p.id) || []);
       const current = principalOn(schedule, today());
-      return { ...p, can_delete: !p.return_count && !p.change_count, current_principal_cents: current, status: p.purchase_date > today() ? '待买入' : current === 0 ? '已清仓' : '持有中' };
+      return { ...p, can_delete: !p.return_count && !p.change_count && !p.has_periods && !p.recurring_enabled, current_principal_cents: current, status: p.purchase_date > today() ? '待买入' : current === 0 ? '已清仓' : '持有中' };
     });
   }
   function saveInvestmentProduct(input, productId) {
@@ -359,6 +492,7 @@ export function openLedger(directory, { today = () => localDate() } = {}) {
       purchase_date: validDate(input.purchase_date), initial_cents: parseMoney(input.initial_amount), note: text(input.note ?? '', 500, '备注') };
     if (existing) {
       capitalSchedule(p, capitalChanges(existing.id));
+      if (db.prepare('SELECT 1 FROM investment_recurring_rules WHERE product_id = ? AND start_date < ? UNION ALL SELECT 1 FROM investment_recurring_periods WHERE product_id = ? AND date < ? LIMIT 1').get(existing.id, p.purchase_date, existing.id, p.purchase_date)) throw new InputError('买入日期不能晚于已有定投日期');
       if (db.prepare('SELECT 1 FROM investment_daily_returns WHERE product_id = ? AND date < ? LIMIT 1').get(existing.id, p.purchase_date)) throw new InputError('买入日期不能晚于已有收益日期');
     }
     return mutate(() => {
@@ -371,6 +505,7 @@ export function openLedger(directory, { today = () => localDate() } = {}) {
   }
   function deleteInvestmentProduct(productId) {
     const p = investmentProduct(productId);
+    if (db.prepare('SELECT 1 FROM investment_recurring_rules WHERE product_id = ? AND enabled = 1 UNION ALL SELECT 1 FROM investment_recurring_periods WHERE product_id = ? LIMIT 1').get(p.id, p.id)) throw new InputError('产品有定投规则或定投记录，不能删除');
     if (db.prepare('SELECT 1 FROM investment_daily_returns WHERE product_id = ? LIMIT 1').get(p.id) || capitalChanges(p.id).length) throw new InputError('产品已有收益或本金变动，不能删除；清仓后会保留历史');
     mutate(() => db.prepare('DELETE FROM investment_products WHERE id = ?').run(p.id));
   }
@@ -485,7 +620,8 @@ export function openLedger(directory, { today = () => localDate() } = {}) {
         day.expected += sum.expected; day.recorded += sum.recorded;
       }
       for (const key of Object.keys(totals)) totals[key] = safeSum(totals[key], sum[key]);
-      return { ...sum, status: p.purchase_date > to ? '待买入' : sum.holding_cost_cents === 0 ? '已清仓' : '持有中', missing: sum.expected - sum.recorded,
+      const assetAmount = sum.holding_cost_cents === 0 ? 0 : safeSum(sum.holding_cost_cents, sum.holding_profit_cents);
+      return { ...sum, asset_amount_cents: assetAmount, status: p.purchase_date > to ? '待买入' : sum.holding_cost_cents === 0 ? '已清仓' : '持有中', missing: sum.expected - sum.recorded,
         ...holdingReturn(sum.holding_profit_cents, sum.holding_cost_cents, sum.expected - sum.recorded) };
     });
     const firstPurchase = products.map(p => p.purchase_date).sort()[0];
@@ -502,16 +638,16 @@ export function openLedger(directory, { today = () => localDate() } = {}) {
     let source;
     let cats;
     let records;
-    let products; let capitalChanges; let returns;
+    let products; let capitalChanges; let returns; let rules; let periods;
     try {
       writeFileSync(temp, buffer, { flag: 'wx' });
       source = new DatabaseSync(temp, { readOnly: true });
-      ({ cats, records, products, capitalChanges, returns } = inspectLedger(source));
+      ({ cats, records, products, capitalChanges, returns, rules, periods } = inspectLedger(source));
     } catch { throw new InputError('备份已损坏、内容无效或版本不兼容，现有账本未更改'); }
     finally { source?.close(); if (existsSync(temp)) unlinkSync(temp); }
     const saved = backup('before-restore');
     mutate(() => {
-      db.exec('DELETE FROM investment_daily_returns; DELETE FROM investment_capital_changes; DELETE FROM investment_products; DELETE FROM entries; DELETE FROM categories; DELETE FROM sqlite_sequence;');
+      db.exec('DELETE FROM investment_recurring_periods; DELETE FROM investment_recurring_rules; DELETE FROM investment_daily_returns; DELETE FROM investment_capital_changes; DELETE FROM investment_products; DELETE FROM entries; DELETE FROM categories; DELETE FROM sqlite_sequence;');
       const insertCat = db.prepare('INSERT INTO categories(id, name, direction, sort_order, active) VALUES (?, ?, ?, ?, ?)');
       const insertEntry = db.prepare('INSERT INTO entries(id, date, category_id, amount_cents, note, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)');
       for (const c of cats) insertCat.run(c.id, c.name, c.direction, c.sort_order, c.active);
@@ -522,6 +658,11 @@ export function openLedger(directory, { today = () => localDate() } = {}) {
       for (const p of products) insertProduct.run(p.id, p.name, p.type, p.purchase_date, p.initial_cents, p.note);
       for (const c of capitalChanges) insertChange.run(c.id, c.product_id, c.date, c.amount_cents, c.note);
       for (const r of returns) insertReturn.run(r.product_id, r.date, r.amount_cents, r.note);
+      const insertRule = db.prepare('INSERT INTO investment_recurring_rules(product_id,start_date,amount_cents,weekdays,enabled,checked_through) VALUES (?,?,?,?,?,?)');
+      for (const r of rules) insertRule.run(r.product_id, r.start_date, r.amount_cents, r.weekdays, r.enabled, r.checked_through);
+      const insertPeriod = db.prepare('INSERT INTO investment_recurring_periods(product_id,date,amount_cents,status,change_id) VALUES (?,?,?,?,?)');
+      for (const r of periods) insertPeriod.run(r.product_id, r.date, r.amount_cents, r.status, r.change_id);
+      settleDue(today());
     });
     return { categories: cats.length, entries: records.length, products: products.length, capital_changes: capitalChanges.length, returns: returns.length, previous_backup: saved.name };
   }
@@ -529,7 +670,9 @@ export function openLedger(directory, { today = () => localDate() } = {}) {
     if (!backups().some(item => item.name === name)) throw new InputError('备份不存在', 404);
     return path.join(backupDir, name);
   }
+  try { checkContributions(); } catch (error) { db.close(); throw error; }
   return { filename, categories, saveCategory, deleteCategory, saveEntry, deleteEntry, entries, stats, csv, backup, backups, backupPath, restore,
+    capitalHistory, recurringSettings, saveRecurringRule, pendingPeriods, resolvePeriods, checkContributions,
     investmentProducts, saveInvestmentProduct, deleteInvestmentProduct, capitalChanges, saveCapitalChange, deleteCapitalChange,
     investmentReturns, saveInvestmentReturns, deleteInvestmentReturn, investmentStats, close: () => db.close() };
 }

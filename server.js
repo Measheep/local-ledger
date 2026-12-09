@@ -23,7 +23,7 @@ export function createApp(directory, { shutdown = () => {} } = {}) {
   });
   app.use('/api/investments/returns', express.json({ limit: '512kb' }));
   app.use(express.json({ limit: '32kb' }));
-  app.get('/api/status', (_req, res) => res.json({ app: 'local-ledger', version: '1.1.0', path: ledger.filename }));
+  app.get('/api/status', (_req, res) => res.json({ app: 'local-ledger', version: '1.2.0', path: ledger.filename }));
   app.get('/api/bootstrap', (_req, res) => res.json({ token, today: localDate(), month: monthRange(), categories: ledger.categories() }));
   app.get('/api/categories', (_req, res) => res.json(ledger.categories()));
   app.post('/api/categories', (req, res) => res.status(201).json({ id: ledger.saveCategory(req.body) }));
@@ -38,7 +38,12 @@ export function createApp(directory, { shutdown = () => {} } = {}) {
   app.post('/api/investments/products', (req, res) => res.status(201).json({ id: ledger.saveInvestmentProduct(req.body) }));
   app.put('/api/investments/products/:id', (req, res) => res.json({ id: ledger.saveInvestmentProduct(req.body, req.params.id) }));
   app.delete('/api/investments/products/:id', (req, res) => { ledger.deleteInvestmentProduct(req.params.id); res.json({ ok: true }); });
-  app.get('/api/investments/products/:id/capital-changes', (req, res) => res.json(ledger.capitalChanges(req.params.id)));
+  app.get('/api/investments/products/:id/capital-changes', (req, res) => res.json(req.query.offset === undefined
+    ? ledger.capitalChanges(req.params.id) : ledger.capitalHistory(req.params.id, req.query.offset)));
+  app.get('/api/investments/products/:id/recurring', (req, res) => res.json(ledger.recurringSettings(req.params.id)));
+  app.put('/api/investments/products/:id/recurring', (req, res) => { ledger.saveRecurringRule(req.params.id, req.body); res.json({ ok: true }); });
+  app.get('/api/investments/products/:id/recurring/pending', (req, res) => res.json(ledger.pendingPeriods(req.params.id)));
+  app.post('/api/investments/products/:id/recurring/pending', (req, res) => { ledger.resolvePeriods(req.params.id, req.body); res.json({ ok: true }); });
   app.post('/api/investments/products/:id/capital-changes', (req, res) => res.status(201).json({ id: ledger.saveCapitalChange(req.params.id, req.body) }));
   app.put('/api/investments/products/:id/capital-changes/:changeId', (req, res) => res.json({ id: ledger.saveCapitalChange(req.params.id, req.body, req.params.changeId) }));
   app.delete('/api/investments/products/:id/capital-changes/:changeId', (req, res) => { ledger.deleteCapitalChange(req.params.id, req.params.changeId); res.json({ ok: true }); });
@@ -79,7 +84,12 @@ if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.ar
   } catch (error) { console.error(error.message); process.exit(1); }
   let server;
   const { app, ledger } = createApp(directory, { shutdown: close });
+  const scheduler = setInterval(() => {
+    try { ledger.checkContributions(); } catch (error) { console.error('定投检查失败，将在下次检查时重试', error); }
+  }, 30_000);
+  scheduler.unref();
   function close() {
+    clearInterval(scheduler);
     server?.close(() => { ledger.close(); process.exit(0); });
     server?.closeIdleConnections();
   }

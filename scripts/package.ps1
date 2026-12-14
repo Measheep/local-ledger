@@ -6,7 +6,7 @@ if (-not $OutputDirectory) { $OutputDirectory = Join-Path $distRoot 'LocalLedger
 $destination = [System.IO.Path]::GetFullPath($OutputDirectory)
 if (-not $destination.StartsWith($distRoot + [System.IO.Path]::DirectorySeparatorChar, [System.StringComparison]::OrdinalIgnoreCase)) { throw 'Package output must stay inside the project dist folder.' }
 New-Item -ItemType Directory -Path $destination -Force | Out-Null
-foreach ($name in @('package.json', 'package-lock.json', 'db.js', 'storage.js', 'server.js', 'Start.cmd', 'README.md')) {
+foreach ($name in @('package.json', 'package-lock.json', 'db.js', 'storage.js', 'server.js', 'Start.cmd', 'README.md', 'ADVANCED.md')) {
     Copy-Item -LiteralPath (Join-Path $projectRoot $name) -Destination (Join-Path $destination $name) -Force
 }
 foreach ($folder in @('public', 'scripts', 'runtime')) { New-Item -ItemType Directory -Path (Join-Path $destination $folder) -Force | Out-Null }
